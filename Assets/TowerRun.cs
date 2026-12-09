@@ -11,7 +11,6 @@ public sealed class TowerRun
         public readonly Definition Definition;
         public readonly Rarity Rarity;
         public readonly int Amount;
-        public bool IsPayoff => Definition.IsPayoff;
         public string Rule => string.Format(Definition.Rule, Amount);
 
         public Card(Definition definition, int floor, Rarity? rarity = null)
@@ -42,7 +41,9 @@ public sealed class TowerRun
     public const int CartonPacks = 4;
     public const int CardsPerPack = 5;
     public const int ExpandedRemovalChoices = 3;
-    private const int LegendaryPackPerThousand = 2;
+    public const int FloorsPerArea = 15;
+    public const int AreaCount = 3;
+    public const int LastFloor = FloorsPerArea * AreaCount;
     private const int LegendaryRewardPerThousand = 5;
 
     private readonly Random random;
@@ -59,19 +60,25 @@ public sealed class TowerRun
     public IReadOnlyList<Card> RemovalChoices => offers.Count == 0 ? removalChoices : Array.Empty<Card>();
     public bool ChoosingCards => offers.Count > 0 || removalChoices.Count > 0;
     public int PoolSize => poolSize;
-    public int ClearedFloor => Floor - 1;
+    public int ClearedFloor => Cleared ? LastFloor : Floor - 1;
     public int NextCard { get; private set; }
     public int RemainingCards { get; private set; }
     public int Floor { get; private set; } = 1;
+    public int Area => (Floor - 1) / FloorsPerArea + 1;
+    public bool IsBossFloor => Floor % FloorsPerArea == 0;
     public int Gold { get; private set; }
     public int Health { get; private set; } = MaxHealth;
     public int Shield { get; private set; }
     public int EnemyPoison { get; private set; }
     public int EnemyBleed { get; private set; }
     public int EnemyHealth { get; private set; } = 22;
-    public int EnemyMaxHealth => 22 + 5 * (Floor - 1);
-    public int EnemyDamage => Math.Min(18, 2 + 3 * (Floor - 1) / 13);
+    public int EnemyMaxHealth => 22 + 5 * (Floor - 1) + 12 * (Area - 1) +
+        (IsBossFloor ? 12 * (Area + 1) : 0);
+    public int EnemyDamage => 2 + 3 * Math.Min(Floor - 1, FloorsPerArea - 1) / 13 +
+        (Area - 1) + (IsBossFloor ? (Area + 1) / 2 : 0);
     public bool Defeated => Health == 0;
+    public bool Cleared { get; private set; }
+    public bool IsOver => Defeated || Cleared;
     public bool HasCards => RemainingCards > 0;
     public bool IsRevealed(int index) => revealed[index];
 
@@ -97,7 +104,7 @@ public sealed class TowerRun
     public bool Buy(Upgrade upgrade)
     {
         int cost = Cost(upgrade);
-        if (Defeated || ChoosingCards || Has(upgrade) || Gold < cost)
+        if (IsOver || ChoosingCards || Has(upgrade) || Gold < cost)
             return false;
 
         Gold -= cost;
@@ -107,7 +114,7 @@ public sealed class TowerRun
 
     public bool Open()
     {
-        if (Defeated || ChoosingCards || HasCards)
+        if (IsOver || ChoosingCards || HasCards)
             return false;
 
         cards.Clear();
@@ -115,36 +122,42 @@ public sealed class TowerRun
         NextCard = 0;
         int packs = Has(Upgrade.Carton) ? CartonPacks : 1;
         var damageCards = pool.FindAll(card => card.DealsDamage);
+        bool hasLegendary = pool.Exists(card => card.IsLegendary);
         for (int pack = 0; pack < packs; pack++)
         {
-            int start = cards.Count;
-            cards.Add(DrawPackCard(damageCards));
-            for (int slot = 1; slot < CardsPerPack; slot++)
-                cards.Add(DrawPackCard(pool));
-            cards.Sort(start, CardsPerPack, Comparer<Card>.Create(
-                (left, right) => left.Definition.DrawOrder.CompareTo(right.Definition.DrawOrder)));
+            for (int slot = 0; slot < CardsPerPack; slot++)
+            {
+                Rarity rarity = RollPackRarity(random.Next(100), slot == CardsPerPack - 1, hasLegendary);
+                cards.Add(DrawPackCard(slot == 0 ? damageCards : pool, rarity));
+            }
         }
 
         RemainingCards = cards.Count;
         return true;
     }
 
-    private Card DrawPackCard(List<Definition> candidates)
+    internal static Rarity RollPackRarity(int roll, bool guaranteedRare, bool hasLegendary)
     {
-        bool legendary = random.Next(1000) < LegendaryPackPerThousand;
-        var eligible = candidates.FindAll(card => card.IsLegendary == legendary);
-        if (eligible.Count == 0)
-            eligible = candidates.FindAll(card => !card.IsLegendary);
+        if (roll == 99)
+            return hasLegendary ? Rarity.Legendary : guaranteedRare ? Rarity.Rare : Rarity.Common;
+        if (guaranteedRare)
+            return roll < 60 ? Rarity.Rare : Rarity.Epic;
+        if (roll < 60)
+            return Rarity.Common;
+        return roll < 90 ? Rarity.Rare : Rarity.Epic;
+    }
 
-        Definition definition = eligible[WeightedIndex(eligible)];
-        return new Card(definition, Floor, definition.RollRarity(random));
+    private Card DrawPackCard(List<Definition> candidates, Rarity rarity)
+    {
+        var eligible = candidates.FindAll(card => card.Allows(rarity));
+        return new Card(eligible[random.Next(eligible.Count)], Floor, rarity);
     }
 
     public bool Flip(int index, out Card card, out Resolution result)
     {
         card = default;
         result = default;
-        if (Defeated || ChoosingCards || index < 0 || index >= cards.Count || revealed[index])
+        if (IsOver || ChoosingCards || index < 0 || index >= cards.Count || revealed[index])
             return false;
 
         card = cards[index];
@@ -162,10 +175,17 @@ public sealed class TowerRun
         {
             result.Reward = 9 + 2 * Floor;
             Gold += result.Reward;
+            EnemyPoison = EnemyBleed = 0;
+            if (Floor == LastFloor)
+            {
+                Cleared = true;
+                return true;
+            }
+
+            bool clearedArea = IsBossFloor;
             Floor++;
             EnemyHealth = EnemyMaxHealth;
-            EnemyPoison = EnemyBleed = 0;
-            Health = Math.Min(MaxHealth, Health + 8);
+            Health = clearedArea ? MaxHealth : Math.Min(MaxHealth, Health + 8 + 5 * (Area - 1));
             PrepareReward();
         }
 
@@ -228,9 +248,7 @@ public sealed class TowerRun
 
     private void PrepareRemovalChoices()
     {
-        int damageTypes = catalog.FindAll(card => card.DealsDamage && !card.IsLegendary && pool.Contains(card)).Count;
-        var removable = catalog.FindAll(card => pool.Contains(card) &&
-            (card.IsLegendary || !card.DealsDamage || damageTypes > 1));
+        var removable = catalog.FindAll(card => pool.Contains(card) && CanRemove(card));
         int count = Math.Min(removable.Count, Has(Upgrade.RemovalChoices) ? ExpandedRemovalChoices : 1);
         for (int index = 0; index < count; index++)
         {
@@ -238,6 +256,20 @@ public sealed class TowerRun
             removalChoices.Add(new Card(removable[pick], Floor));
             removable.RemoveAt(pick);
         }
+    }
+
+    private bool CanRemove(Definition candidate)
+    {
+        if (!candidate.DealsDamage || candidate.IsLegendary)
+            return true;
+
+        // Keep a damaging card eligible for every guaranteed pack rarity.
+        for (Rarity rarity = Rarity.Common; rarity < Rarity.Legendary; rarity++)
+            if (candidate.Allows(rarity) && !pool.Exists(card =>
+                    !card.Equals(candidate) && card.DealsDamage && card.Allows(rarity)))
+                return false;
+
+        return true;
     }
 
     private int WeightedIndex(List<Definition> candidates)

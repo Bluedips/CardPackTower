@@ -18,11 +18,8 @@ public sealed class TowerScreen : MonoBehaviour
 
     private static readonly string[] Themes = { "철벽", "혈투", "역병", "보급" };
     private static readonly Color[] ThemeColors = { Blue, Rose, Mint, Gold };
-    private static readonly string[][] ThemeIcons = {
-        new[] { "11111", "10001", "10001", "01010", "00100" },
-        new[] { "00100", "01110", "11111", "11111", "01110" },
-        new[] { "01010", "00100", "11111", "00100", "01010" },
-        new[] { "01110", "11111", "11011", "11111", "01110" }
+    private static readonly Color[] ArtShadows = {
+        Hex(0x3d68a0), Hex(0xa83a60), Hex(0x38816e), Hex(0xa9764a)
     };
     private static readonly string[] Rarities = { "일반", "희귀", "영웅", "전설" };
     private static readonly Color[] RarityColors = { White, Blue, Violet, Gold };
@@ -35,6 +32,8 @@ public sealed class TowerScreen : MonoBehaviour
         "제거 후보가 1장에서 최대 3장으로 늘어납니다."
     };
     private static readonly string[] Enemies = { "동굴 슬라임", "탑의 박쥐", "뿔 달린 망령" };
+    private static readonly string[] BossNames = { "동굴의 왕", "핏빛 날개의 여왕", "탑의 지배자" };
+    private static readonly Color[] AreaColors = { Mint, Violet, Rose };
 
     private readonly List<LogEntry> history = new List<LogEntry>(6);
     private readonly Dictionary<(int, Color, TextAnchor, bool), GUIStyle> styles =
@@ -43,6 +42,9 @@ public sealed class TowerScreen : MonoBehaviour
     private Font font;
     private Texture2D hero;
     private Texture2D[] monsters;
+    private Texture2D[] bosses;
+    private readonly Dictionary<TowerCards.Artwork, Texture2D> cardArt =
+        new Dictionary<TowerCards.Artwork, Texture2D>();
     private GUIStyle click;
     private bool menu;
     private bool poolMenu;
@@ -107,6 +109,30 @@ public sealed class TowerScreen : MonoBehaviour
                 "..bvvvbbvvvb..", "..bvvb..bvvb..", "...bb....bb...", ".............."
             }, Rose, Hex(0x502541), Hex(0xce536f))
         };
+        bosses = new[] {
+            Sprite(new[] {
+                ".w..w....w..w.", ".bwwb....bwwb.", "..bvvvvvvvvb..", "..bvvbvvbvvb..",
+                ".bvvvvvvvvvvb.", ".bvvvbbbbvvvb.", "bvvvwvwwvwvvvb", "bvvvvvvvvvvvvb",
+                "bvssssssssssvb", ".bssssssssssb.", "..bbbbbbbbbb..", ".............."
+            }, Mint, Hex(0x214944), Hex(0x56a68e)),
+            Sprite(new[] {
+                "b............b", "vb..w....w..bv", "vvb.bw..wb.bvv", "vsvb.bvvb.bvsv",
+                "bsvvbvvvvbvvsb", ".bvvbwvvwbvvb.", "..bsbvbbvbsb..", "...bbvvvvbb...",
+                ".....bwwb.....", "....bvvvvb....", "....bb..bb....", ".............."
+            }, Violet, Hex(0x392558), Hex(0xaa63b4)),
+            Sprite(new[] {
+                ".b..........b.", ".vb........bv.", "..vb.w..w.bv..", "..bvvvbbvvvb..",
+                "...bvvwwvvb...", "..bvvbvvbvvb..", ".bvvvvvvvvvvb.", ".bvsvssssvsbv.",
+                "bvbsbvvvvbsbvb", "bb..bvvvvb..bb", "...bbvbbvbb...", "...bbb..bbb..."
+            }, Rose, Hex(0x502541), Hex(0xce536f))
+        };
+        foreach (var definition in TowerCards.Catalog())
+        {
+            int theme = (int)definition.Theme;
+            var art = Sprite(TowerCardArt.Patterns[definition.Art], ThemeColors[theme], Hex(0x3a2d4a), ArtShadows[theme]);
+            art.name = definition.Art.ToString();
+            cardArt.Add(definition.Art, art);
+        }
         Restart();
     }
 
@@ -116,6 +142,11 @@ public sealed class TowerScreen : MonoBehaviour
         if (monsters != null)
             foreach (Texture2D monster in monsters)
                 Destroy(monster);
+        if (bosses != null)
+            foreach (Texture2D boss in bosses)
+                Destroy(boss);
+        foreach (Texture2D art in cardArt.Values)
+            Destroy(art);
         Destroy(font);
     }
 
@@ -132,7 +163,7 @@ public sealed class TowerScreen : MonoBehaviour
 
     private void Update()
     {
-        if (menu || poolMenu || run.Defeated || run.ChoosingCards || Time.unscaledTime < nextAction)
+        if (menu || poolMenu || run.IsOver || run.ChoosingCards || Time.unscaledTime < nextAction)
             return;
 
         if (!run.HasCards && run.Has(TowerRun.Upgrade.AutoOpen))
@@ -202,7 +233,7 @@ public sealed class TowerScreen : MonoBehaviour
         GUI.matrix = Matrix4x4.TRS(
             new Vector3((Screen.width - Width * scale) / 2, (Screen.height - Height * scale) / 2, 0),
             Quaternion.identity, new Vector3(scale, scale, 1));
-        GUI.enabled = !menu && !poolMenu && !run.Defeated && !run.ChoosingCards;
+        GUI.enabled = !menu && !poolMenu && !run.IsOver && !run.ChoosingCards;
         hoveredCard = null;
         DrawBattle();
         DrawCards();
@@ -210,17 +241,22 @@ public sealed class TowerScreen : MonoBehaviour
         if (GUI.enabled && hoveredCard.HasValue)
             DrawCardTooltip(hoveredCard.Value);
         GUI.enabled = true;
-        if (menu || poolMenu || ((run.Defeated || run.ChoosingCards) && !IsRevealing))
+        if (menu || poolMenu || ((run.IsOver || run.ChoosingCards) && !IsRevealing))
             DrawOverlay();
         GUI.matrix = Matrix4x4.identity;
     }
 
     private void DrawBattle()
     {
-        Frame(new Rect(12, 12, 818, 317), Panel, Edge);
+        int area = run.Area - 1;
+        bool boss = run.IsBossFloor;
+        Color areaTint = AreaColors[area];
+        Frame(new Rect(12, 12, 818, 317), Panel, boss ? Gold : areaTint);
         Fill(new Rect(16, 16, 810, 43), Hex(0x2e243e));
         Label(new Rect(31, 16, 350, 43), "CARD PACK TOWER", 21, Gold);
-        Label(new Rect(629, 16, 181, 43), "전투   /   " + run.Floor + "층", 17, White, TextAnchor.MiddleRight);
+        Label(new Rect(475, 16, 335, 43),
+            run.Area + "구역  /  " + run.Floor + "층" + (boss ? "  /  보스전" : ""),
+            17, boss ? Gold : areaTint, TextAnchor.MiddleRight);
 
         Fill(new Rect(26, 70, 790, 240), Hex(0x171422));
         for (int x = 32; x < 810; x += 39)
@@ -238,7 +274,7 @@ public sealed class TowerScreen : MonoBehaviour
             12, Muted, TextAnchor.MiddleCenter);
         int enemy = (run.Floor - 1) % monsters.Length;
         DrawHealth(92, "탐험가", run.Health, TowerRun.MaxHealth, Mint);
-        DrawHealth(570, Enemies[enemy], run.EnemyHealth, run.EnemyMaxHealth, Rose);
+        DrawHealth(570, boss ? BossNames[area] : Enemies[enemy], run.EnemyHealth, run.EnemyMaxHealth, boss ? Gold : Rose);
         Label(new Rect(92, 135, 165, 24), "보호막 " + run.Shield, 14, Blue);
         Label(new Rect(553, 135, 196, 24), "카드마다 반격  " + run.EnemyDamage, 14, Rose, TextAnchor.MiddleRight);
 
@@ -250,7 +286,10 @@ public sealed class TowerScreen : MonoBehaviour
         GUI.DrawTexture(new Rect(124 + Mathf.Round(strike), 172, 126, 108), hero);
         float counter = enemyActed && elapsed >= 0.12f && elapsed < 0.34f
             ? Mathf.Sin((elapsed - 0.12f) / 0.22f * Mathf.PI) * 21 : 0;
-        GUI.DrawTexture(new Rect(602 + Mathf.Round(strike / 2 - counter), 172, 126, 108), monsters[enemy]);
+        float enemyOffset = Mathf.Round(strike / 2 - counter);
+        Rect enemyRect = boss ? new Rect(588 + enemyOffset, 172, 154, 108)
+            : new Rect(602 + enemyOffset, 172, 126, 108);
+        GUI.DrawTexture(enemyRect, boss ? bosses[area] : monsters[enemy]);
         if (elapsed < 1.15f)
         {
             var notice = new Rect(335, 164 - Mathf.Round(elapsed * 15), 172, 36);
@@ -410,19 +449,22 @@ public sealed class TowerScreen : MonoBehaviour
         Fill(new Rect(slot.x + 2, slot.y + 2, 4, slot.height - 4), themeColor);
         if (compact)
         {
-            Label(new Rect(slot.x + 9, slot.y, slot.width - 15, 23), card.Definition.Name, 13, White);
-            Label(new Rect(slot.x + 9, slot.y + 22, slot.width - 15, 19),
-                Themes[theme] + "  ·  " + Rarities[rarity], 11, tint);
+            DrawArtwork(new Rect(slot.x + 10, slot.y + 11, 24, 24), card.Definition);
+            Label(new Rect(slot.x + 38, slot.y + 4, slot.width - 42, 28),
+                card.Definition.Name, 11, White, TextAnchor.UpperLeft, true);
+            Label(new Rect(slot.x + 38, slot.y + 29, slot.width - 42, 14),
+                Themes[theme] + "  ·  " + Rarities[rarity], 10, tint);
             return;
         }
 
         Label(new Rect(slot.x + 8, slot.y + 5, slot.width - 14, 19),
             Themes[theme] + "  ·  " + Rarities[rarity], 12, tint, TextAnchor.MiddleCenter);
-        DrawThemeIcon(theme, slot.center.x, slot.y + 47, 5);
-        Label(new Rect(slot.x + 6, slot.y + 69, slot.width - 11, 24),
+        Frame(new Rect(slot.x + 9, slot.y + 25, slot.width - 17, 56), Ink, Edge);
+        DrawArtwork(new Rect(slot.center.x - 24, slot.y + 29, 48, 48), card.Definition);
+        Label(new Rect(slot.x + 6, slot.y + 82, slot.width - 11, 23),
             card.Definition.Name, 14, White, TextAnchor.MiddleCenter);
-        Fill(new Rect(slot.x + 8, slot.y + 97, slot.width - 15, 1), themeColor);
-        Label(new Rect(slot.x + 9, slot.y + 105, slot.width - 17, 60),
+        Fill(new Rect(slot.x + 8, slot.y + 106, slot.width - 15, 1), themeColor);
+        Label(new Rect(slot.x + 9, slot.y + 111, slot.width - 17, 55),
             card.Rule, 12, White, TextAnchor.UpperCenter, true);
     }
 
@@ -431,23 +473,14 @@ public sealed class TowerScreen : MonoBehaviour
         int theme = (int)card.Definition.Theme;
         var rect = new Rect(238, 234, 368, 88);
         Frame(rect, Ink, ThemeColors[theme]);
-        Label(new Rect(rect.x + 12, rect.y + 6, rect.width - 24, 22),
+        DrawArtwork(new Rect(rect.x + 12, rect.y + 14, 60, 60), card.Definition);
+        Label(new Rect(rect.x + 84, rect.y + 6, rect.width - 96, 22),
             card.Definition.Name + "  ·  " + Rarities[(int)card.Rarity], 16, ThemeColors[theme]);
-        Label(new Rect(rect.x + 12, rect.y + 34, rect.width - 24, 46),
+        Label(new Rect(rect.x + 84, rect.y + 34, rect.width - 96, 46),
             card.Rule, 15, White, TextAnchor.UpperLeft, true);
     }
 
-    private static void DrawThemeIcon(int theme, float x, float y, int size)
-    {
-        var icon = ThemeIcons[theme];
-        float half = icon.Length * size / 2f;
-        for (int row = 0; row < icon.Length; row++)
-        for (int column = 0; column < icon[row].Length; column++)
-        {
-            if (icon[row][column] == '1')
-                Fill(new Rect(x - half + column * size, y - half + row * size, size, size), ThemeColors[theme]);
-        }
-    }
+    private void DrawArtwork(Rect rect, TowerCards.Definition card) => GUI.DrawTexture(rect, cardArt[card.Art]);
 
     private void DrawSidebar()
     {
@@ -496,11 +529,14 @@ public sealed class TowerScreen : MonoBehaviour
             return;
         }
 
-        if (run.Defeated)
+        if (run.IsOver)
         {
-            Frame(new Rect(365, 210, 410, 218), Panel, Rose);
-            Label(new Rect(365, 231, 410, 54), "탐험 종료", 27, Rose, TextAnchor.MiddleCenter);
-            Label(new Rect(365, 284, 410, 45), "도달한 층  " + run.Floor + "F", 18, White, TextAnchor.MiddleCenter);
+            Color tint = run.Cleared ? Gold : Rose;
+            Frame(new Rect(365, 210, 410, 218), Panel, tint);
+            Label(new Rect(365, 231, 410, 54), run.Cleared ? "탑 최종 클리어" : "탐험 종료",
+                27, tint, TextAnchor.MiddleCenter);
+            string summary = run.Cleared ? "3구역 보스 전원 격파" : "도달한 층  " + run.Floor + "F";
+            Label(new Rect(365, 284, 410, 45), summary, 18, White, TextAnchor.MiddleCenter);
             if (DrawButton(new Rect(460, 346, 220, 54), "다시 시작", Gold))
                 Restart();
             return;
@@ -567,7 +603,7 @@ public sealed class TowerScreen : MonoBehaviour
             int theme = (int)definition.Theme;
             int y = 148 + (index - first) * 62;
             Frame(new Rect(180, y, 780, 56), Ink, Edge);
-            DrawThemeIcon(theme, 203, y + 28, 4);
+            DrawArtwork(new Rect(186, y + 10, 36, 36), definition);
             Label(new Rect(224, y + 4, 208, 24), definition.Name, 16, White);
             Label(new Rect(224, y + 27, 208, 23), Themes[theme] + "  ·  " + AllowedRarityLabel(definition),
                 13, RarityColors[(int)card.Rarity]);
@@ -639,11 +675,12 @@ public sealed class TowerScreen : MonoBehaviour
         Fill(new Rect(rect.x + 2, rect.y + 2, rect.width - 4, 32), Hex(0x302440));
         Label(new Rect(rect.x + 3, rect.y + 3, rect.width - 6, 29),
             Themes[theme] + "  ·  " + AllowedRarityLabel(card.Definition), 14, rarityColor, TextAnchor.MiddleCenter);
-        DrawThemeIcon(theme, rect.center.x, rect.y + 67, 7);
-        Label(new Rect(rect.x + 8, rect.y + 97, rect.width - 16, 29),
+        Frame(new Rect(rect.x + 13, rect.y + 39, rect.width - 26, 76), Hex(0x191420), Edge);
+        DrawArtwork(new Rect(rect.center.x - 36, rect.y + 41, 72, 72), card.Definition);
+        Label(new Rect(rect.x + 8, rect.y + 118, rect.width - 16, 27),
             card.Definition.Name, 20, White, TextAnchor.MiddleCenter);
-        Fill(new Rect(rect.x + 14, rect.y + 133, rect.width - 28, 1), themeColor);
-        Label(new Rect(rect.x + 11, rect.y + 144, rect.width - 22, 56),
+        Fill(new Rect(rect.x + 14, rect.y + 147, rect.width - 28, 1), themeColor);
+        Label(new Rect(rect.x + 11, rect.y + 153, rect.width - 22, 49),
             card.Rule, 14, White, TextAnchor.UpperCenter, true);
     }
 
