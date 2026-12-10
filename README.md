@@ -26,8 +26,3 @@
 
 Windows 64비트용 빌드입니다. 플레이에는 Unity 설치가 필요하지 않습니다.
 
-## Unity에서 프로젝트 열기
-
-1. Unity Hub에 프로젝트 폴더를 추가하고 Unity **6000.6.12f1**로 엽니다.
-2. [Tower.unity](Assets/Scenes/Tower.unity) 씬을 열고 **Play**를 누릅니다.
-3. 준비 거점에서 카드팩을 산 뒤 **탑으로 출발**을 누릅니다.
