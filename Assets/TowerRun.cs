@@ -5,6 +5,19 @@ using static TowerCards;
 public sealed class TowerRun
 {
     public enum Upgrade { AutoOpen, AutoFlip, Carton, RemovalChoices }
+    public enum ExpeditionEnd { None, SuppliesSpent, Defeat, Victory }
+
+    public readonly struct MarketSale
+    {
+        public readonly Card Card;
+        public readonly int Gold;
+
+        public MarketSale(Card card, int gold)
+        {
+            Card = card;
+            Gold = gold;
+        }
+    }
 
     public readonly struct Card
     {
@@ -33,7 +46,7 @@ public sealed class TowerRun
         public int StatusDamage;
         public int Retaliation;
         public int Blocked;
-        public int Reward;
+        public bool EnemyDefeated;
         public bool EnemyActed;
     }
 
@@ -44,6 +57,9 @@ public sealed class TowerRun
     public const int FloorsPerArea = 15;
     public const int AreaCount = 3;
     public const int LastFloor = FloorsPerArea * AreaCount;
+    public const int PackPrice = 20;
+    public const int SortingPay = 30;
+    public const int SortingCards = 6;
     private const int LegendaryRewardPerThousand = 5;
 
     private readonly Random random;
@@ -54,19 +70,37 @@ public sealed class TowerRun
     private readonly List<Definition> catalog = new List<Definition>(Catalog());
     private readonly List<Definition> offers = new List<Definition>(3);
     private readonly List<Card> removalChoices = new List<Card>(ExpandedRemovalChoices);
+    private readonly List<Definition> sortingJob = new List<Definition>(SortingCards);
+    private readonly bool[] sorted = new bool[SortingCards];
+    private readonly List<MarketSale> marketSales = new List<MarketSale>(CardsPerPack);
+    private readonly bool[] marketRevealed = new bool[CardsPerPack];
+    private readonly Dictionary<Artwork, int> marketDemand = new Dictionary<Artwork, int>();
     private int poolSize = 3;
     public IReadOnlyList<Card> Cards => cards;
     public IReadOnlyList<Definition> RewardChoices => offers;
     public IReadOnlyList<Card> RemovalChoices => offers.Count == 0 ? removalChoices : Array.Empty<Card>();
     public bool ChoosingCards => offers.Count > 0 || removalChoices.Count > 0;
     public int PoolSize => poolSize;
+    public IReadOnlyList<Definition> MarketCards => catalog;
+    public bool HasMarketLegendary => catalog.Exists(card => card.IsLegendary);
     public int ClearedFloor => Cleared ? LastFloor : Floor - 1;
     public int NextCard { get; private set; }
     public int RemainingCards { get; private set; }
     public int Floor { get; private set; } = 1;
     public int Area => (Floor - 1) / FloorsPerArea + 1;
     public bool IsBossFloor => Floor % FloorsPerArea == 0;
-    public int Gold { get; private set; }
+    public int Gold { get; private set; } = 44;
+    public int Packs { get; private set; }
+    public bool InTower { get; private set; }
+    public bool TowerConquered { get; private set; }
+    public int BestFloor { get; private set; }
+    public int LastExpeditionFloor { get; private set; }
+    public ExpeditionEnd LastExpedition { get; private set; }
+    public IReadOnlyList<Definition> SortingJob => sortingJob;
+    public IReadOnlyList<MarketSale> MarketSales => marketSales;
+    public int SortingRemaining { get; private set; }
+    public int MarketPayout { get; private set; }
+    public int MarketRemaining { get; private set; }
     public int Health { get; private set; } = MaxHealth;
     public int Shield { get; private set; }
     public int EnemyPoison { get; private set; }
@@ -78,13 +112,160 @@ public sealed class TowerRun
         (Area - 1) + (IsBossFloor ? (Area + 1) / 2 : 0);
     public bool Defeated => Health == 0;
     public bool Cleared { get; private set; }
-    public bool IsOver => Defeated || Cleared;
+    public ExpeditionEnd EndReason => ExpeditionStatus();
+    public bool IsOver => EndReason != ExpeditionEnd.None;
+    public bool AutoOpenEnabled { get; private set; }
+    public bool AutoFlipEnabled { get; private set; }
     public bool HasCards => RemainingCards > 0;
     public bool IsRevealed(int index) => revealed[index];
 
     public TowerRun(Random random = null)
     {
         this.random = random ?? new Random();
+        RefreshMarket();
+    }
+
+    private ExpeditionEnd ExpeditionStatus()
+    {
+        if (!InTower)
+            return ExpeditionEnd.None;
+        if (Cleared)
+            return ExpeditionEnd.Victory;
+        if (Defeated)
+            return ExpeditionEnd.Defeat;
+        return Packs == 0 && !HasCards && !ChoosingCards ? ExpeditionEnd.SuppliesSpent : ExpeditionEnd.None;
+    }
+
+    public bool BuyPacks(int quantity)
+    {
+        if (InTower || quantity <= 0 || quantity > Gold / PackPrice || Packs > int.MaxValue - quantity)
+            return false;
+
+        Gold -= quantity * PackPrice;
+        Packs += quantity;
+        return true;
+    }
+
+    public bool StartExpedition()
+    {
+        if (InTower || Packs == 0 || MarketRemaining > 0)
+            return false;
+
+        InTower = true;
+        Floor = 1;
+        BestFloor = Math.Max(BestFloor, Floor);
+        Health = MaxHealth;
+        Shield = EnemyPoison = EnemyBleed = 0;
+        EnemyHealth = EnemyMaxHealth;
+        Cleared = false;
+        cards.Clear();
+        Array.Clear(revealed, 0, revealed.Length);
+        NextCard = RemainingCards = 0;
+        return true;
+    }
+
+    public bool ReturnToPreparation()
+    {
+        ExpeditionEnd reason = EndReason;
+        if (reason == ExpeditionEnd.None)
+            return false;
+
+        LastExpedition = reason;
+        LastExpeditionFloor = Floor;
+        InTower = false;
+        offers.Clear();
+        removalChoices.Clear();
+        RefreshMarket();
+        return true;
+    }
+
+    public bool OpenForMarket()
+    {
+        if (InTower || Packs == 0 || MarketRemaining > 0)
+            return false;
+
+        var opened = new List<Card>(CardsPerPack);
+        DrawPacks(opened, catalog, 1, 1);
+        marketSales.Clear();
+        Array.Clear(marketRevealed, 0, marketRevealed.Length);
+        MarketPayout = 0;
+        foreach (var card in opened)
+            marketSales.Add(new MarketSale(card, MarketPrice(card.Rarity, marketDemand[card.Definition.Art])));
+
+        Packs--;
+        MarketRemaining = marketSales.Count;
+        return true;
+    }
+
+    internal static int MarketPrice(Rarity rarity, int demand)
+    {
+        switch (rarity)
+        {
+            case Rarity.Common: return 1;
+            case Rarity.Rare: return 3 + demand;
+            case Rarity.Epic: return 5 + demand;
+            case Rarity.Legendary: return 100 + demand;
+            default: throw new ArgumentOutOfRangeException(nameof(rarity));
+        }
+    }
+
+    public bool IsMarketRevealed(int index) => marketRevealed[index];
+
+    public bool SellMarketCard(int index)
+    {
+        if (InTower || index < 0 || index >= marketSales.Count || marketRevealed[index])
+            return false;
+
+        marketRevealed[index] = true;
+        MarketRemaining--;
+        int price = marketSales[index].Gold;
+        MarketPayout += price;
+        Gold += price;
+        return true;
+    }
+
+    private void RefreshMarket()
+    {
+        foreach (Definition card in catalog)
+            marketDemand[card.Art] = random.Next(3) - 1;
+    }
+
+    public bool BeginSortingJob()
+    {
+        if (InTower || SortingRemaining > 0)
+            return false;
+
+        sortingJob.Clear();
+        Array.Clear(sorted, 0, sorted.Length);
+        for (int index = 0; index < SortingCards; index++)
+        {
+            Theme theme = (Theme)(index < 4 ? index : random.Next(4));
+            var candidates = catalog.FindAll(card => card.Theme == theme);
+            sortingJob.Add(candidates[random.Next(candidates.Count)]);
+        }
+        for (int index = sortingJob.Count - 1; index > 0; index--)
+        {
+            int other = random.Next(index + 1);
+            var card = sortingJob[index];
+            sortingJob[index] = sortingJob[other];
+            sortingJob[other] = card;
+        }
+
+        SortingRemaining = SortingCards;
+        return true;
+    }
+
+    public bool IsSorted(int index) => sorted[index];
+
+    public bool SortCard(int index, Theme theme)
+    {
+        if (InTower || index < 0 || index >= sortingJob.Count || sorted[index] || sortingJob[index].Theme != theme)
+            return false;
+
+        sorted[index] = true;
+        if (--SortingRemaining == 0)
+            Gold += SortingPay;
+        return true;
     }
 
     public bool Has(Upgrade upgrade) => upgrades[(int)upgrade];
@@ -109,55 +290,75 @@ public sealed class TowerRun
 
         Gold -= cost;
         upgrades[(int)upgrade] = true;
+        SetAutomation(upgrade, true);
         return true;
+    }
+
+    public bool SetAutomation(Upgrade upgrade, bool enabled)
+    {
+        switch (upgrade)
+        {
+            case Upgrade.AutoOpen when Has(upgrade):
+                AutoOpenEnabled = enabled;
+                return true;
+            case Upgrade.AutoFlip when Has(upgrade):
+                AutoFlipEnabled = enabled;
+                return true;
+            default:
+                return false;
+        }
     }
 
     public bool Open()
     {
-        if (IsOver || ChoosingCards || HasCards)
+        if (!InTower || IsOver || ChoosingCards || HasCards || Packs == 0)
             return false;
 
         cards.Clear();
         Array.Clear(revealed, 0, revealed.Length);
         NextCard = 0;
-        int packs = Has(Upgrade.Carton) ? CartonPacks : 1;
-        var damageCards = pool.FindAll(card => card.DealsDamage);
-        bool hasLegendary = pool.Exists(card => card.IsLegendary);
+        int packs = Has(Upgrade.Carton) ? Math.Min(Packs, CartonPacks) : 1;
+        DrawPacks(cards, pool, packs, Floor, ensureDamage: true);
+        Packs -= packs;
+        RemainingCards = cards.Count;
+        return true;
+    }
+
+    private void DrawPacks(List<Card> target, List<Definition> drawPool, int packs, int floor, bool ensureDamage = false)
+    {
+        List<Definition> firstSlot = ensureDamage ? drawPool.FindAll(card => card.DealsDamage) : drawPool;
+        bool hasLegendary = drawPool.Exists(card => card.IsLegendary);
         for (int pack = 0; pack < packs; pack++)
         {
             for (int slot = 0; slot < CardsPerPack; slot++)
             {
                 Rarity rarity = RollPackRarity(random.Next(100), slot == CardsPerPack - 1, hasLegendary);
-                cards.Add(DrawPackCard(slot == 0 ? damageCards : pool, rarity));
+                target.Add(DrawPackCard(slot == 0 ? firstSlot : drawPool, rarity, floor));
             }
         }
 
-        RemainingCards = cards.Count;
-        return true;
     }
 
     internal static Rarity RollPackRarity(int roll, bool guaranteedRare, bool hasLegendary)
     {
         if (roll == 99)
             return hasLegendary ? Rarity.Legendary : guaranteedRare ? Rarity.Rare : Rarity.Common;
-        if (guaranteedRare)
-            return roll < 60 ? Rarity.Rare : Rarity.Epic;
-        if (roll < 60)
+        if (roll < 70 && !guaranteedRare)
             return Rarity.Common;
         return roll < 90 ? Rarity.Rare : Rarity.Epic;
     }
 
-    private Card DrawPackCard(List<Definition> candidates, Rarity rarity)
+    private Card DrawPackCard(List<Definition> candidates, Rarity rarity, int floor)
     {
         var eligible = candidates.FindAll(card => card.Allows(rarity));
-        return new Card(eligible[random.Next(eligible.Count)], Floor, rarity);
+        return new Card(eligible[random.Next(eligible.Count)], floor, rarity);
     }
 
     public bool Flip(int index, out Card card, out Resolution result)
     {
         card = default;
         result = default;
-        if (IsOver || ChoosingCards || index < 0 || index >= cards.Count || revealed[index])
+        if (!InTower || IsOver || ChoosingCards || index < 0 || index >= cards.Count || revealed[index])
             return false;
 
         card = cards[index];
@@ -167,23 +368,23 @@ public sealed class TowerRun
             NextCard++;
 
         ApplyCard(card, ref result);
-        Gold++;
         if (EnemyHealth > 0)
             ResolveEnemyTurn(ref result);
 
         if (EnemyHealth == 0)
         {
-            result.Reward = 9 + 2 * Floor;
-            Gold += result.Reward;
+            result.EnemyDefeated = true;
             EnemyPoison = EnemyBleed = 0;
             if (Floor == LastFloor)
             {
                 Cleared = true;
+                TowerConquered = true;
                 return true;
             }
 
             bool clearedArea = IsBossFloor;
             Floor++;
+            BestFloor = Math.Max(BestFloor, Floor);
             EnemyHealth = EnemyMaxHealth;
             Health = clearedArea ? MaxHealth : Math.Min(MaxHealth, Health + 8 + 5 * (Area - 1));
             PrepareReward();
