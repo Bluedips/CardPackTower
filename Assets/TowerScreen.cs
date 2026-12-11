@@ -44,6 +44,15 @@ public sealed class TowerScreen : MonoBehaviour
     private readonly Dictionary<(int, Color, TextAnchor, bool), GUIStyle> styles =
         new Dictionary<(int, Color, TextAnchor, bool), GUIStyle>();
     private TowerRun run;
+    private TowerAudio sound;
+    private int dealSoundCount;
+    private int dealSoundsPlayed;
+    private float dealSoundStart;
+    private bool tearSoundPending;
+    private bool revealSoundPending;
+    private bool counterSoundPending;
+    private bool marketSoundPending;
+    private TowerRun.Resolution battleSounds;
     private Font font;
     private Texture2D hero;
     private Texture2D[] monsters;
@@ -65,6 +74,7 @@ public sealed class TowerScreen : MonoBehaviour
     private float menuOpenedAt;
     private float pausedTime;
     private int poolPage;
+    private bool showingMarketPool;
     private const int PoolPageSize = 6;
     private readonly List<TowerCards.Definition> shownPool = new List<TowerCards.Definition>();
     private readonly int[] marketFirstOdds = new int[Rarities.Length];
@@ -127,6 +137,8 @@ public sealed class TowerScreen : MonoBehaviour
         camera.clearFlags = CameraClearFlags.SolidColor;
         camera.backgroundColor = Ink;
         camera.cullingMask = 0;
+        gameObject.AddComponent<AudioListener>();
+        sound = gameObject.AddComponent<TowerAudio>();
         font = Font.CreateDynamicFontFromOSFont(new[] {
             "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR", "NanumGothic", "Arial"
         }, 18);
@@ -194,11 +206,15 @@ public sealed class TowerScreen : MonoBehaviour
         pausedTime = 0;
         revealedIndex = -1;
         lastFlip = lastOpen = -10;
+        dealSoundCount = dealSoundsPlayed = 0;
+        tearSoundPending = revealSoundPending = counterSoundPending = marketSoundPending = false;
         nextAction = BattleTime;
     }
 
     private void Update()
     {
+        if (openMenu == Menu.None)
+            UpdateSound();
         if (!run.InTower || openMenu != Menu.None || run.ChoosingCards || BattleTime < nextAction)
             return;
 
@@ -222,6 +238,7 @@ public sealed class TowerScreen : MonoBehaviour
         {
             revealedIndex = -1;
             lastOpen = BattleTime;
+            ScheduleOpeningSound(run.Cards.Count);
             nextAction = lastOpen + DealEnd(run.Cards.Count) + 0.15f;
         }
     }
@@ -256,9 +273,70 @@ public sealed class TowerScreen : MonoBehaviour
             history.RemoveAt(6);
 
         lastFlip = BattleTime;
+        sound.Play(TowerAudio.Cue.Turn);
+        battleSounds = result;
+        revealSoundPending = counterSoundPending = true;
         revealedIndex = index;
         revealDuration = RevealDurations[(int)card.Rarity];
         nextAction = lastFlip + (run.HasCards ? revealDuration + 0.16f : 1.0f);
+    }
+
+    private void ScheduleOpeningSound(int count)
+    {
+        dealSoundStart = BattleTime;
+        dealSoundCount = count;
+        dealSoundsPlayed = 0;
+        tearSoundPending = true;
+    }
+
+    private void UpdateSound()
+    {
+        float dealAge = BattleTime - dealSoundStart;
+        if (tearSoundPending && dealAge >= 0.09f)
+        {
+            sound.Play(TowerAudio.Cue.Tear);
+            tearSoundPending = false;
+        }
+        int landed = dealSoundsPlayed;
+        while (dealSoundsPlayed < dealSoundCount &&
+               dealAge >= DealStart(dealSoundsPlayed, dealSoundCount) + CardFlightDuration)
+            dealSoundsPlayed++;
+        if (dealSoundsPlayed > landed)
+            sound.Play(TowerAudio.Cue.Deal);
+
+        if (marketSoundPending && BattleTime - lastMarketFlip >= FlipHalfway)
+        {
+            marketSoundPending = false;
+            sound.PlayRarity(run.MarketSales[marketRevealIndex].Card.Rarity);
+            sound.Play(TowerAudio.Cue.Coin);
+        }
+        if (revealSoundPending && BattleTime - lastFlip >= FlipHalfway)
+        {
+            revealSoundPending = false;
+            sound.PlayRarity(run.Cards[revealedIndex].Rarity);
+            if (battleSounds.Damage + battleSounds.StatusDamage > 0)
+                sound.Play(TowerAudio.Cue.Strike);
+            else if (battleSounds.ShieldGained > 0)
+                sound.Play(TowerAudio.Cue.Guard);
+            else if (battleSounds.Healed > 0)
+                sound.Play(TowerAudio.Cue.Heal);
+        }
+        if (counterSoundPending && BattleTime - lastFlip >= 0.22f)
+        {
+            counterSoundPending = false;
+            if (run.Defeated)
+                sound.Play(TowerAudio.Cue.Defeat);
+            else if (battleSounds.EnemyDefeated)
+                sound.Play(TowerAudio.Cue.Clear);
+            else if (battleSounds.EnemyActed)
+                sound.Play(battleSounds.Retaliation > 0 ? TowerAudio.Cue.Counter : TowerAudio.Cue.Guard);
+        }
+    }
+
+    private void DrawSoundToggle(Rect rect)
+    {
+        if (DrawMetalButton(rect, sound.Muted ? "소리 OFF" : "소리 ON", sound.Muted ? Muted : Gold))
+            sound.Toggle();
     }
 
     private void OnGUI()
@@ -306,6 +384,7 @@ public sealed class TowerScreen : MonoBehaviour
     private void DrawPreparation()
     {
         DrawFaceFrame(new Rect(12, 12, 1116, 75), Hex(0xbd8961), Hex(0x663b63), 14);
+        DrawSoundToggle(new Rect(718, 33, 99, 31));
         DrawDiamond(47, 49, 13, Gold);
         DrawDiamond(47, 49, 7, Hex(0x824e6f));
         Label(new Rect(72, 21, 455, 32), "탑 앞의 준비 거점", 24, Gold);
@@ -423,6 +502,8 @@ public sealed class TowerScreen : MonoBehaviour
                         continue;
                     if (!run.SortCard(draggedSortingCard, (TowerCards.Theme)theme))
                         sortingNotice = "카드에 표시된 테마와 같은 상자에 넣어주세요.";
+                    else
+                        sound.Play(run.SortingRemaining == 0 ? TowerAudio.Cue.Coin : TowerAudio.Cue.Deal);
                     break;
                 }
                 draggedSortingCard = -1;
@@ -497,6 +578,7 @@ public sealed class TowerScreen : MonoBehaviour
         {
             lastMarketOpen = BattleTime;
             marketRevealIndex = -1;
+            ScheduleOpeningSound(TowerRun.CardsPerPack);
         }
         if (DrawMetalButton(new Rect(1068, 230, 38, 39), "?", Gold))
             OpenMarketOdds();
@@ -511,9 +593,12 @@ public sealed class TowerScreen : MonoBehaviour
 
         if (DrawMetalButton(new Rect(703, 476, 403, 39), "업그레이드", Gold, true))
             OpenMenu(Menu.Upgrades);
-        if (DrawMetalButton(new Rect(703, 523, 403, 39), "판매 카드 목록  ·  " + run.MarketCards.Count + "종", Violet))
+        if (DrawMetalButton(new Rect(703, 523, 196, 39), "전투 카드 목록  ·  " + run.PoolSize + "종", Violet))
             OpenPool();
-        Label(new Rect(705, 575, 397, 27), "판매용 팩에는 등록된 모든 카드가 등장합니다.", 13, Muted, TextAnchor.MiddleCenter);
+        if (DrawMetalButton(new Rect(909, 523, 197, 39), "판매 카드 목록  ·  " + run.MarketCards.Count + "종", Rose))
+            OpenPool(market: true);
+        Label(new Rect(705, 575, 397, 27), "전투용 팩은 현재 풀, 판매용 팩은 전체 카드를 사용합니다.",
+            13, Muted, TextAnchor.MiddleCenter);
 
         DrawPackage(pack, false, run.MarketRemaining > 0 || IsMarketRevealing, MarketOpeningElapsed);
         if (run.MarketSales.Count == 0)
@@ -556,6 +641,8 @@ public sealed class TowerScreen : MonoBehaviour
                         marketRevealIndex = index;
                         lastMarketFlip = BattleTime;
                         marketRevealDuration = RevealDurations[rarity];
+                        marketSoundPending = true;
+                        sound.Play(TowerAudio.Cue.Turn);
                     }
                 }
                 continue;
@@ -618,6 +705,7 @@ public sealed class TowerScreen : MonoBehaviour
         DrawDiamond(48, 39, 8, Gold);
         DrawDiamond(48, 39, 4, Hex(0x74496a));
         Label(new Rect(65, 22, 319, 38), "CARD PACK TOWER", 21, Gold);
+        DrawSoundToggle(new Rect(389, 25, 92, 30));
         Label(new Rect(475, 22, 326, 38),
             run.Area + "구역  /  " + run.Floor + "층" + (boss ? "  /  보스전" : ""),
             17, boss ? Gold : areaTint, TextAnchor.MiddleRight);
@@ -1210,10 +1298,11 @@ public sealed class TowerScreen : MonoBehaviour
             CloseMenu();
     }
 
-    private void OpenPool()
+    private void OpenPool(bool market = false)
     {
+        showingMarketPool = market;
         shownPool.Clear();
-        shownPool.AddRange(run.InTower ? run.AvailableCards() : run.MarketCards);
+        shownPool.AddRange(market ? run.MarketCards : run.AvailableCards());
         poolPage = 0;
         OpenMenu(Menu.CardPool);
     }
@@ -1238,10 +1327,10 @@ public sealed class TowerScreen : MonoBehaviour
         DrawCardCorners(header, Hex(0xe9bb78), 10);
         DrawDiamond(148, 67, 9, Gold);
         DrawDiamond(148, 67, 4, Hex(0x9a6787));
-        string title = run.InTower ? "등장 카드 목록" : "판매 카드 목록";
+        string title = showingMarketPool ? "판매 카드 목록" : "전투 카드 목록";
         Label(new Rect(169, 48, 540, 28), title + "  ·  " + shownPool.Count + "종", 24, Gold);
-        string detail = run.InTower ? "다음 전투 팩에 나올 수 있는 카드와 기본 등급 효과" :
-            "판매용 팩에 나오는 전체 카드와 기본 등급 효과";
+        string detail = showingMarketPool ? "판매용 팩에 나오는 전체 카드와 기본 등급 효과" :
+            "다음 전투 팩에 나올 수 있는 카드와 기본 등급 효과";
         Label(new Rect(169, 77, 610, 18), detail, 13, Muted);
         if (DrawMetalButton(new Rect(830, 52, 170, 38),
                 run.ChoosingCards ? "선택으로 돌아가기" : "닫기", Violet))
